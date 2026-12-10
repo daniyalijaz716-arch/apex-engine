@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# council - blind independent answers from every available lane, then one synthesis (Phase 9).
+#
+#   council "<self-contained hard question>"
+#
+# For hard questions only: it costs one call per lane plus a synthesis on Opus. Each lane
+# answers alone (no lane sees another's answer). The synthesiser gets the answers as A/B/C in
+# shuffled order, without the lane names, so it weighs evidence rather than brand, and must
+# say where they disagree and which claims it could not check. Needs at least 2 answers.
+# Everything goes through bin/lane, so the kill switch, caps and limit parking apply.
+# Output: ~/.claude/learning/council/<timestamp>/ (answers, key, synthesis.md).
+set -uo pipefail
+q="${1:-}"; [ -n "$q" ] || { echo 'usage: council "<question>"' >&2; exit 64; }
+LANE="$HOME/.claude/bin/lane"
+D="$HOME/.claude/learning/council/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$D"
+printf '%s\n' "$q" > "$D/question.txt"
+
+ask="Answer independently and carefully. State your reasoning and the evidence for each load-bearing claim; say plainly what you are unsure of.
+
+Question: $q"
+for l in codex agy claude; do
+  ( "$LANE" "$l" "$ask" > "$D/$l.md" 2> "$D/$l.err"; echo $? > "$D/$l.rc" ) &
+done
+wait
+
+got=()
+for l in codex agy claude; do
+  if [ "$(cat "$D/$l.rc")" = 0 ] && [ -s "$D/$l.md" ]; then got+=("$l"); else echo "council: $l unavailable ($(tail -1 "$D/$l.err" | cut -c1-120))" >&2; fi
+done
+[ "${#got[@]}" -ge 2 ] || { echo "council: only ${#got[@]} answer(s); a council needs 2+. Nothing synthesised." >&2; exit 75; }
+
+# Blind: shuffle, relabel A/B/C, keep the key on disk only.
+mapfile -t order < <(printf '%s\n' "${got[@]}" | shuf)
+labels=(A B C); body=""; : > "$D/key.txt"
+for i in "${!order[@]}"; do
+  body+="=== Answer ${labels[$i]} ===
+$(head -c 12000 "$D/${order[$i]}.md")
+
+"
+  echo "${labels[$i]}=${order[$i]}" >> "$D/key.txt"
+done
+
+synth="You are synthesising independent answers to one question. You do not know who wrote them.
+1. Where they agree, state the shared answer.
+2. Where they disagree, decide on the evidence and reasoning given, not on confidence or length; say which answer you followed and why.
+3. List any load-bearing claim none of them supported with evidence.
+4. Give the final answer.
+
+Question: $q
+
+$body"
+LANE_MODEL="${COUNCIL_MODEL:-claude-opus-5-5}" "$LANE" claude "$synth" > "$D/synthesis.md" || { echo "council: synthesis failed; answers kept in $D" >&2; exit 1; }
+cat "$D/synthesis.md"
+echo; echo "council: ${#got[@]} answers (${got[*]}), synthesis in $D/synthesis.md" >&2

@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# lane - the one door every delegated model call goes through (APEX Phase 4).
+#
+#   lane codex  "<task>"    -> cx exec (ChatGPT subscription)
+#   lane agy    "<task>"    -> agy -p   (Google subscription, once installed and signed in)
+#   lane claude "<task>"    -> claude -p on Sonnet 5.5 (Claude subscription)
+#   lane status             -> today's calls per lane against the caps, and the stop state
+#
+# The limits live here, in code, not in a prompt (CLAUDE.md: never let a model hold a hard
+# limit). Every lane today is a flat subscription, so these cap ALLOWANCE, not money: no lane
+# may be metered until a spend cap with the owner's approval exists for it.
+#   - kill switch: the file ~/.claude/APEX_STOP stops every lane at once (guard-bash also
+#     refuses direct cx/agy/claude -p calls while it exists, GUARD-OK or not)
+#   - per-lane daily call cap, counted from the log, local date
+#   - one retry at most, only on a failed exit; a timeout is not retried
+#   - wall-clock timeout per call (LANE_TIMEOUT, default 900 s)
+# Log: ~/.claude/learning/lanes.log  (time, lane, attempt, exit, seconds) - what ran, not
+# what was attempted, and never the task text, which may carry client data.
+set -uo pipefail
+
+STOP="$HOME/.claude/APEX_STOP"
+LOG="$HOME/.claude/learning/lanes.log"
+TIMEOUT="${LANE_TIMEOUT:-900}"
+declare -A CAP=([codex]=40 [agy]=40 [claude]=60)
+
+used_today() { [ -f "$LOG" ] && awk -F'\t' -v d="$(date +%F)" -v l="$1" '$1 ~ "^"d && $2==l && $3==1' "$LOG" | wc -l || echo 0; }
+
+# A provider usage limit is not retried: it cannot succeed until the reset. The lane is
+# parked for COOL seconds (marker file) so `lane any` moves straight to the next lane.
+COOL="${LANE_COOLDOWN:-3600}"
+LIMITRE='usage limit|hit your (usage |5-hour |weekly )?limit|rate.?limit|quota exceeded|resource.?exhausted'
+parked() { local f="$HOME/.claude/learning/lane-limit-$1"; [ -f "$f" ] && [ $(( $(date +%s) - $(stat -c %Y "$f") )) -lt "$COOL" ]; }
+
+lane="${1:-}"; shift || true
+case "$lane" in
+  status)
+    [ -f "$STOP" ] && echo "STOPPED: $STOP exists ($(head -1 "$STOP"))" || echo "running (no stop file)"
+    for l in codex agy claude; do printf '%-7s %3s / %s calls today%s\n' "$l" "$(used_today "$l" | tr -d ' ')" "${CAP[$l]}" "$(parked "$l" && echo '  (parked: provider limit)')"; done
+    exit 0 ;;
+  any)
+    # Continuity (Phase 5b): first lane that is not stopped, capped or parked. Order puts the
+    # non-Claude lanes first because `any` is used exactly when Claude's own allowance is short.
+    for l in ${LANE_ORDER:-codex agy claude}; do
+      parked "$l" && continue
+      "$0" "$l" "$@"; rc=$?
+      [ "$rc" -eq 0 ] && exit 0
+      [ "$rc" -eq 75 ] || [ "$rc" -eq 127 ] || exit "$rc"   # a real failure stops here
+    done
+    echo "lane: no lane available (all stopped, capped, parked or not installed)" >&2; exit 75 ;;
+  codex|agy|claude) ;;
+  *) echo "usage: lane codex|agy|claude|any \"<task>\"  |  lane status" >&2; exit 64 ;;
+esac
+task="${1:-}"; [ -n "$task" ] || { echo "lane: empty task" >&2; exit 64; }
+
+if [ -f "$STOP" ]; then echo "lane: STOPPED - $STOP exists. Remove it to resume delegation." >&2; exit 75; fi
+n=$(used_today "$lane" | tr -d ' ')
+if [ "$n" -ge "${CAP[$lane]}" ]; then
+  echo "lane: daily cap reached for $lane ($n/${CAP[$lane]}). Not retried; try another lane or tomorrow." >&2; exit 75
+fi
+if parked "$lane"; then echo "lane: $lane is parked after a provider usage limit; try another lane" >&2; exit 75; fi
+
+run() {
+  case "$lane" in
+    codex)  timeout "$TIMEOUT" cx exec --skip-git-repo-check "$task" ;;
+    agy)    local a; a=$(command -v agy || echo "$HOME/AppData/Local/agy/bin/agy.exe")
+            [ -x "$a" ] || { echo "lane: agy not installed (APEX Phase 5)" >&2; return 127; }
+            timeout "$TIMEOUT" "$a" -p "$task" --sandbox --print-timeout "${TIMEOUT}s" < /dev/null ;;
+    claude) CLAUDE_LANE=1 MSYS_NO_PATHCONV=1 timeout "$TIMEOUT" claude -p "$task" --model "${LANE_MODEL:-claude-sonnet-5-5}" \
+              --no-session-persistence --max-turns "${LANE_MAX_TURNS:-30}" --max-budget-usd "${LANE_MAX_USD:-2.00}" < /dev/null ;;
+  esac
+}
+
+mkdir -p "$(dirname "$LOG")"
+for attempt in 1 2; do
+  t0=$(date +%s); err=$(mktemp)
+  run 2> >(tee "$err" >&2); rc=$?; wait
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "$lane" "$attempt" "$rc" "$(( $(date +%s) - t0 ))" >> "$LOG"
+  if [ "$rc" -ne 0 ] && grep -qiE "$LIMITRE" "$err"; then
+    rm -f "$err"; touch "$HOME/.claude/learning/lane-limit-$lane"
+    echo "lane: $lane hit its provider usage limit; parked for ${COOL}s, not retried" >&2; exit 75
+  fi
+  # A lane that needs sign-in must not retry: the retry opens a second browser sign-in nobody
+  # asked for (seen 11 Dec 2026 with agy before its first interactive login).
+  if [ "$rc" -ne 0 ] && grep -qiE 'authenticat|not logged in|please (run /)?log ?in|sign.?in required' "$err"; then
+    rm -f "$err"; echo "lane: $lane is not signed in; sign in once interactively. Not retried." >&2; exit 75
+  fi
+  rm -f "$err"
+  [ "$rc" -eq 0 ] && exit 0
+  [ "$rc" -eq 124 ] && { echo "lane: $lane timed out after ${TIMEOUT}s; not retried" >&2; exit 124; }
+  [ "$rc" -eq 127 ] && exit 127
+  [ -f "$STOP" ] && exit 75
+done
+echo "lane: $lane failed twice (exit $rc); stopping, no third try" >&2
+exit "$rc"
